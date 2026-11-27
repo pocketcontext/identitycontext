@@ -36,11 +36,38 @@ consumes:
 PocketDeploy owns the standard shared OCI vault, HSM RSA3072 key, dedicated IAM
 principal/policy and generated API authentication key. The service cannot create,
 rotate, disable or delete the signing key. JWKS is fetched once at bootstrap and
-kept in memory; public requests never trigger a subprocess or OCI call. Each
-signing process has a twenty-second limit and only two OCI signing processes may
-run concurrently. Excess requests fail closed. No HSM signing key material is
-exported. The signer dependencies are hash-pinned in
+kept in memory; public requests never trigger a subprocess or OCI call. No HSM
+signing key material is exported. The signer dependencies are hash-pinned in
 `docker/requirements-signing.txt`.
+
+## Persistent signer
+
+Before PocketContext serves, the entrypoint starts `docker/signer.py supervise`
+with only the `IDENTITYCONTEXT_OCI_*`/`IDENTITYCONTEXT_KMS_*` settings, `PATH` and
+locale. The supervisor runs `signer.py daemon` and restarts it with one- to
+ten-second backoff if it exits. The daemon imports the OCI SDK once, builds three
+KMS crypto clients and one management client, and keeps their HTTPS connections
+alive, so an assertion costs roughly one HSM sign call. The server process no
+longer receives the OCI/KMS settings. Startup overlaps SDK import with the
+initial replica synchronization and refuses to serve unless the daemon answers
+within thirty seconds (at least five after synchronization), inside ONCE's
+120-second window; JWKS bootstrap then fetches keys through the daemon.
+
+The daemon listens on `/run/identitycontext-signer/signer.sock` (directory 0700,
+socket 0600, Linux peer-UID check). Requests are length-bounded (8 KiB in, 64 KiB
+out). Hooks call `python3 -I -S docker/signer.py client sign|jwks`, a
+standard-library client that never imports the SDK and prints only a JWT, JWKS or
+the fixed failure. Claim validation (issuer, audiences, Workspace email, times,
+key version, signature length) runs in the daemon immediately before each HSM
+call. At most three KMS calls run at once; a request waits at most four seconds
+for a client and at most sixteen connections are accepted, otherwise it fails
+closed with 503. OCI calls keep `(5, 10)` second timeouts without SDK retries; one
+immediate retry covers a kept-alive connection closed by KMS, never a slow or
+answered failure. Each client operation has a twenty-second deadline, and a KMS
+call exceeding twenty-five seconds makes the daemon exit for supervised restart.
+While the daemon restarts, clients wait up to three seconds to connect and then
+fail closed; `/up` does not depend on the signer. SDK logging, warnings and
+thread tracebacks are suppressed; the signer logs only fixed messages.
 
 Register the separate Internal Google Web client with exactly
 `https://id.pocketcontext.com/api/oauth2-redirect`. Scopes are `openid email
@@ -88,7 +115,9 @@ Run unit tests, HTTP protocol/revocation tests, adversarial synthetic Google
 provider tests and actual browser tests documented in README. Native AMD64 and
 ARM64 container CI runs missing-config rejection, persistent restart and populated
 replica recovery before publishing the multi-architecture image. It uses a pinned
-MinIO source fixture and replaces only the external signer in disposable tests.
+MinIO source fixture and replaces only the OCI clients in disposable tests: the
+image's supervisor, daemon, socket client and claim validation run, and smoke
+checks verify that signing settings reach only the signer.
 No test flag bypasses signing in the production application.
 
 The CI deploy job stays disabled until `COLORS_PROFILE=pocketdeploy-v2` is set

@@ -4,6 +4,9 @@
 The default command requires an existing database or a recoverable replica.
 `init` is a one-shot fresh-install operation; `serve` is Litestream's child.
 Python replaces itself with Litestream/PocketContext once preparation is done.
+Before serving, `serve` starts the signing supervisor (which keeps a persistent
+KMS signer daemon running) with only the signing settings, waits for it to be
+ready, and removes those settings from the server's environment.
 """
 import argparse
 from contextlib import closing
@@ -16,6 +19,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 
 APP = Path('/app')
 # Must match the database path in /etc/litestream.yml.
@@ -25,6 +29,12 @@ LITESTREAM = '/usr/local/bin/litestream'
 SELF = '/usr/local/bin/identitycontext-entrypoint.py'
 CONFIG = '/etc/litestream.yml'
 SOCKET = '/run/litestream.sock'
+SIGNER = str(APP / 'docker' / 'signer.py')
+# The signer becomes ready without network access (SDK import and client setup).
+SIGNER_READY_SECONDS = 30
+SIGNING_PREFIXES = ('IDENTITYCONTEXT_OCI_', 'IDENTITYCONTEXT_KMS_')
+SIGNER_ENV = ('PATH', 'HOME', 'LANG', 'LC_ALL', 'TZ', 'SSL_CERT_FILE', 'REQUESTS_CA_BUNDLE',
+              'IDENTITYCONTEXT_SIGNER_SOCKET')
 
 
 
@@ -220,19 +230,75 @@ def prepare(data, initialize=False):
         log('database initialized; run normal startup on this volume to begin replication')
 
 
-def serve():
-    validate_config()
-    try:
-        run_command([LITESTREAM, 'sync', '-wait', '-timeout', '60', '-socket', SOCKET,
-                     str(DATA / 'data.db')], timeout=65)
-    except (StartupError, subprocess.TimeoutExpired):
-        raise StartupError('initial replica synchronization failed; refusing to serve') from None
-    log('initial replica synchronization complete')
-    env = dict(os.environ)
+def signer_environment(source):
+    """Only the signing supervisor/daemon receives the OCI and KMS settings."""
+    return {key: value for key, value in source.items()
+            if key in SIGNER_ENV or key.startswith(SIGNING_PREFIXES)}
+
+
+def server_environment(source):
+    env = dict(source)
     for key in ('LITESTREAM_ACCESS_KEY_ID', 'LITESTREAM_SECRET_ACCESS_KEY',
                 'AWS_ACCESS_KEY_ID', 'AWS_SECRET_ACCESS_KEY', 'AWS_SESSION_TOKEN',
                 'IDENTITYCONTEXT_SUPERUSER_PASSWORD'):
         env.pop(key, None)
+    for key in list(env):
+        if key.startswith(SIGNING_PREFIXES):
+            del env[key]
+    return env
+
+
+def start_signer():
+    """The supervisor stays a child of this PID after exec and restarts the daemon."""
+    return subprocess.Popen(['python3', '-I', SIGNER, 'supervise'], env=signer_environment(os.environ),
+                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, close_fds=True)
+
+
+def wait_for_signer(supervisor, deadline, run=subprocess.run, clock=time.monotonic, pause=time.sleep):
+    env = {key: value for key, value in os.environ.items() if key in SIGNER_ENV}
+    while True:
+        if supervisor.poll() is not None:
+            raise StartupError('identity signer supervisor exited; refusing to serve')
+        try:
+            if run(['python3', '-I', '-S', SIGNER, 'client', 'ping'], env=env, stdin=subprocess.DEVNULL,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10).returncode == 0:
+                return
+        except subprocess.TimeoutExpired:
+            pass
+        if clock() >= deadline:
+            raise StartupError('identity signer did not become ready; refusing to serve')
+        pause(0.5)
+
+
+def stop_signer(supervisor):
+    if supervisor.poll() is None:
+        supervisor.terminate()
+        try:
+            supervisor.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            supervisor.kill()
+            supervisor.wait()
+
+
+def serve():
+    validate_config()
+    clock = time.monotonic
+    # Start first so SDK import and client setup overlap the initial replica sync.
+    ready_by = clock() + SIGNER_READY_SECONDS
+    supervisor = start_signer()
+    try:
+        try:
+            run_command([LITESTREAM, 'sync', '-wait', '-timeout', '60', '-socket', SOCKET,
+                         str(DATA / 'data.db')], timeout=65)
+        except (StartupError, subprocess.TimeoutExpired):
+            raise StartupError('initial replica synchronization failed; refusing to serve') from None
+        log('initial replica synchronization complete')
+        wait_for_signer(supervisor, max(ready_by, clock() + 5))
+        log('identity signer ready')
+    except BaseException:
+        stop_signer(supervisor)
+        raise
+    env = server_environment(os.environ)
     args = [SERVER, 'serve', '--http=0.0.0.0:80', *app_flags(DATA)]
     origin = env.get('BASE_URL', '').rstrip('/')
     if origin:

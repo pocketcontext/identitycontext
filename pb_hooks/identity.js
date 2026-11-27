@@ -80,10 +80,16 @@ function withSession(e,callback,touch){
 }
 function session(e){safe(e);return e.json(200,withSession(e,(_,s,u)=>({email:email(u.getString('email')),subject:u.id,expires:s.getInt('expires'),idle_expires:s.getInt('idle_expires')}),true));}
 function logout(e){safe(e);withSession(e,(tx,s)=>{s.set('revoked',true);tx.save(s);},false);return e.json(200,{revoked:true});}
+// The persistent signer daemon holds the KMS clients; this stdlib-only client
+// never imports the OCI SDK or receives signing credentials. Fixed failures only.
+function signer(operation,payload){
+ const cmd=$os.cmd('python3','-I','-S',__hooks+'/../docker/signer.py','client',operation);
+ let reader=null;
+ if(payload!==undefined){reader=$filesystem.fileFromBytes(toBytes(JSON.stringify(payload)),'claims.json').reader.open();cmd.stdin=reader;}
+ try{return toString(cmd.output()).trim();}finally{if(reader)reader.close();}
+}
 function sign(payload){
- const cmd=$os.cmd('python3','-I',__hooks+'/../docker/signer.py','sign');
- const reader=$filesystem.fileFromBytes(toBytes(JSON.stringify(payload)),'claims.json').reader.open();cmd.stdin=reader;
- try{return toString(cmd.output()).trim();}catch(_){throw new ApiError(503,'Identity signing is unavailable.',{});}finally{reader.close();}
+ try{return signer('sign',payload);}catch(_){throw new ApiError(503,'Identity signing is unavailable.',{});}
 }
 function assertion(e){
  safe(e);const data=input(e);
@@ -93,7 +99,7 @@ function assertion(e){
  return e.json(200,{assertion:sign(claims),expires_in:60});
 }
 function warmKeys(app){
- try{const cmd=$os.cmd('python3','-I',__hooks+'/../docker/signer.py','jwks');const value=JSON.parse(toString(cmd.output()));if(!Array.isArray(value.keys))throw new Error();app.store().set('identityJWKS',JSON.stringify(value));}catch(_){throw new Error('Identity verification keys could not be loaded; startup stopped.');}
+ try{const value=JSON.parse(signer('jwks'));if(!Array.isArray(value.keys))throw new Error();app.store().set('identityJWKS',JSON.stringify(value));}catch(_){throw new Error('Identity verification keys could not be loaded; startup stopped.');}
 }
 function jwks(e){
  e.response.header().set('Cache-Control','public, max-age=60');

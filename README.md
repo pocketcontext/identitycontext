@@ -40,7 +40,10 @@ python3 docker/smoke.py smoke --image identitycontext:ci
 python3 docker/smoke.py restore --image identitycontext:ci
 ```
 
-The signing unit tests require `cryptography`; no OCI credentials are used.
+The signing unit tests require `cryptography`; no OCI credentials are used. They
+exercise the persistent signer daemon over a real Unix socket with mocked KMS
+clients. Integration and container tests run the real supervisor, daemon and
+client with `tests/signer_fixture.py` replacing only the OCI clients.
 Browser tests use Playwright and a local synthetic provider, never live Google.
 See [deployment and recovery](docs/deployment.md) before provisioning or releasing.
 The new app's source is public; deployment configuration and all credentials stay

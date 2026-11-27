@@ -52,8 +52,11 @@ already running can finish.
 `/.well-known/jwks.json` publishes configured current and retained previous
 verification keys. Signing uses a dedicated OCI principal with only key-specific
 sign/read permissions, a standard shared vault, and an HSM RSA3072 key. The HSM
-private key is never exported. API authentication credentials remain private.
-KMS failures fail closed; clients do not silently fall back to another login.
+private key is never exported. API authentication credentials remain private and
+are held only by the persistent signer daemon, which keeps KMS connections open
+and validates every claim set before signing (see deployment). KMS failures,
+saturation and signer restarts fail closed with 503 within a bounded time;
+clients do not silently fall back to another login.
 
 ## Client contract
 
