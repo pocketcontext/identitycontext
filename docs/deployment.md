@@ -51,7 +51,9 @@ alive, so an assertion costs roughly one HSM sign call. The server process no
 longer receives the OCI/KMS settings. Startup overlaps SDK import with the
 initial replica synchronization and refuses to serve unless the daemon answers
 within thirty seconds (at least five after synchronization), inside ONCE's
-120-second window; JWKS bootstrap then fetches keys through the daemon.
+120-second window; JWKS bootstrap then fetches keys through the daemon. Only the
+`serve` command loads JWKS; preparation commands (`migrate`, `superuser upsert`)
+run before the daemon exists and never contact KMS.
 
 The daemon listens on `/run/identitycontext-signer/signer.sock` (directory 0700,
 socket 0600, Linux peer-UID check). Requests are length-bounded (8 KiB in, 64 KiB

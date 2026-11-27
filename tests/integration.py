@@ -37,12 +37,17 @@ def server(binary):
         # Unix socket paths are short; keep the private socket directory under /tmp when present.
         sockets=Path(tempfile.mkdtemp(prefix='idsg-',dir='/tmp' if os.path.isdir('/tmp') else None))
         env['IDENTITYCONTEXT_SIGNER_SOCKET']=str(sockets/'signer.sock')
+        # CLI commands bootstrap hooks before any signer daemon exists, as in the entrypoint.
+        for args in (['migrate','up'],['superuser','upsert','admin@example.test','SyntheticAdminPassword123!']):
+            result=subprocess.run(common+args,cwd=directory,env=env,capture_output=True,text=True)
+            assert result.returncode==0,result.stdout+result.stderr
+        # Serving still requires verification keys from the daemon: without it, startup stops.
+        refused=subprocess.run(common+['serve','--http','127.0.0.1:0'],cwd=directory,env=env,capture_output=True,text=True,timeout=60)
+        assert refused.returncode!=0 and 'Identity verification keys could not be loaded' in refused.stdout+refused.stderr
         supervisor=subprocess.Popen([sys.executable,'-I',str(directory/'docker/signer.py'),'supervise'],cwd=directory,env=env,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
         for _ in range(100):
             if subprocess.run([sys.executable,'-I','-S',str(directory/'docker/signer.py'),'client','ping'],env=env,capture_output=True).returncode==0:break
         else:raise AssertionError('Signer daemon did not become ready')
-        result=subprocess.run(common+['superuser','upsert','admin@example.test','SyntheticAdminPassword123!'],cwd=directory,env=env,capture_output=True,text=True)
-        assert result.returncode==0,result.stdout+result.stderr
         with socket.socket() as sock:
             sock.bind(('127.0.0.1',0));port=sock.getsockname()[1]
         with open(directory/'server.log','w+') as log:

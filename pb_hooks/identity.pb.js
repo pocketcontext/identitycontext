@@ -1,4 +1,6 @@
-onBootstrap(e=>{e.next();require(`${__hooks}/identity.js`).warmKeys(e.app);});
+// Only `serve` handles requests and needs the signer daemon's JWKS. CLI commands
+// (migrate, superuser upsert) bootstrap too but run before the daemon starts.
+onBootstrap(e=>{e.next();if($os.args.slice(1).includes('serve'))require(`${__hooks}/identity.js`).warmKeys(e.app);});
 routerAdd('POST','/api/identity/login/start',e=>require(`${__hooks}/identity.js`).start(e),$apis.bodyLimit(4096));
 routerAdd('POST','/api/identity/login/approve',e=>require(`${__hooks}/identity.js`).approve(e),$apis.requireAuth('users'),$apis.bodyLimit(4096));
 routerAdd('POST','/api/identity/login/redeem',e=>require(`${__hooks}/identity.js`).redeem(e),$apis.bodyLimit(4096));
